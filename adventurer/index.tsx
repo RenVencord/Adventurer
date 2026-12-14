@@ -262,6 +262,11 @@ const settings = definePluginSettings({
             syncVideoMarathonCheckboxes();
         }
     },
+    idlePoke: {
+        type: OptionType.BOOLEAN,
+        description: "Reset Discord's idle timer each time a quest video or game starts, so a long session does not show you as idle after 10 minutes (Recommended)",
+        default: true
+    },
     enableGameTracking: {
         type: OptionType.BOOLEAN,
         description: "Automatically track and complete game quests",
@@ -565,89 +570,81 @@ function toggleSkipQuest(questId: string) {
     }
 }
 
-const _patchedDetectableGames = new Map<string, { exeName: string }>();
-let _origGetDetectableGame: any = null;
-let _origGetGameByExecutable: any = null;
-let _origFindGame: any = null;
+// Stub executables that Discord's own detectables list does not name for a quest's application. The list
+// reaches the game store through GAMES_DATABASE_UPDATE and the native scanner's game list is rebuilt from
+// the store afterwards, so a running stub with such a name is detected and fingerprinted like any listed
+// game. Nothing is faked in the running game store.
+const _addedGameExecutables = new Map<string, { name: string; exe: string }>();
+let _gamesInterceptor: ((action: any) => void) | null = null;
 
-function patchGameStoreForApp(appId: string, exeName: string) {
-    if (!GameStore) return;
-    _patchedDetectableGames.set(String(appId), { exeName });
-
-    if (!_origGetDetectableGame && GameStore.getDetectableGame) {
-        _origGetDetectableGame = GameStore.getDetectableGame.bind(GameStore);
-        GameStore.getDetectableGame = function(id: string) {
-            const game = _origGetDetectableGame(id);
-            const patch = _patchedDetectableGames.get(String(id));
-            if (patch && game) {
-                return {
-                    ...game,
-                    executables: [
-                        { name: patch.exeName, os: "win32" },
-                        { name: patch.exeName, os: "linux" }
-                    ]
-                };
-            }
-            return game;
-        };
-    }
-
-    if (!_origGetGameByExecutable && GameStore.getGameByExecutable) {
-        _origGetGameByExecutable = GameStore.getGameByExecutable.bind(GameStore);
-        GameStore.getGameByExecutable = function(exe: string) {
-            if (exe) {
-                const cleanExe = exe.toLowerCase().replace(/\\/g, "/").split("/").pop() ?? "";
-                for (const [id, patch] of _patchedDetectableGames.entries()) {
-                    if (cleanExe === patch.exeName.toLowerCase()) {
-                        return GameStore.getDetectableGame(id);
-                    }
-                }
-            }
-            return _origGetGameByExecutable(exe);
-        };
-    }
-
-    if (!_origFindGame && GameStore.findGame) {
-        _origFindGame = GameStore.findGame.bind(GameStore);
-        GameStore.findGame = function(query: any, cb: any) {
-            if (query?.exePath) {
-                const cleanExe = String(query.exePath).toLowerCase().replace(/\\/g, "/").split("/").pop() ?? "";
-                for (const [id, patch] of _patchedDetectableGames.entries()) {
-                    if (cleanExe === patch.exeName.toLowerCase()) {
-                        return GameStore.getDetectableGame(id);
-                    }
-                }
-            }
-            if (query?.name) {
-                const queryName = String(query.name).toLowerCase();
-                for (const [id] of _patchedDetectableGames.entries()) {
-                    const patchedGame = GameStore.getDetectableGame(id);
-                    if (patchedGame?.name && patchedGame.name.toLowerCase() === queryName) {
-                        return patchedGame;
-                    }
-                }
-            }
-            return _origFindGame(query, cb);
-        };
-    }
+function addedExecutables(exe: string) {
+    return [{ name: exe, os: "win32" }, { name: exe, os: "linux" }];
 }
 
-function unpatchGameStore() {
-    if (GameStore) {
-        if (_origGetDetectableGame) {
-            GameStore.getDetectableGame = _origGetDetectableGame;
-            _origGetDetectableGame = null;
+// The game as the store holds it, in the shape list entries arrive in.
+function storedGame(id: string) {
+    const stored = GameStore.getDetectableGame(id);
+    return stored ? { id: stored.id, name: stored.name, executables: stored.executables ?? [], aliases: stored.aliases ?? [], third_party_skus: stored.thirdPartySkus ?? [] } : null;
+}
+
+// Every list update carries the added executables again, since a new list replaces the stored games.
+function gamesWithAddedExecutables(games: any[]): any[] {
+    const result = [...games];
+    for (const [id, added] of _addedGameExecutables) {
+        const index = result.findIndex(game => String(game?.id) === id);
+        // A list that leaves the game out would drop it when it replaces the stored games, so the stored
+        // record stands in for it there.
+        const game = index === -1 ? storedGame(id) : result[index];
+        if (!game) {
+            result.push({ id, name: added.name, executables: addedExecutables(added.exe), aliases: [], third_party_skus: [] });
+            continue;
         }
-        if (_origGetGameByExecutable) {
-            GameStore.getGameByExecutable = _origGetGameByExecutable;
-            _origGetGameByExecutable = null;
-        }
-        if (_origFindGame) {
-            GameStore.findGame = _origFindGame;
-            _origFindGame = null;
-        }
+        const alreadyNames = game.executables?.some((exe: any) => exe.name === added.exe);
+        if (alreadyNames && index !== -1) continue;
+        const merged = alreadyNames ? game : { ...game, executables: [...(game.executables ?? []), ...addedExecutables(added.exe)] };
+        if (index === -1) result.push(merged);
+        else result[index] = merged;
     }
-    _patchedDetectableGames.clear();
+    return result;
+}
+
+function questAppName(quest: any, appId: string): string {
+    const config = quest?.config ?? {};
+    return config.application?.name
+        ?? config.taskConfigV2?.tasks?.PLAY_ON_DESKTOP?.applications?.[0]?.name
+        ?? config.messages?.gameTitle
+        ?? config.messages?.questName
+        ?? appId;
+}
+
+function addGameExecutable(appId: string, exe: string, name: string) {
+    _addedGameExecutables.set(String(appId), { name, exe });
+    if (!_gamesInterceptor) {
+        _gamesInterceptor = action => {
+            if (action?.type !== "GAMES_DATABASE_UPDATE") return;
+            action.games = gamesWithAddedExecutables(action.games ?? []);
+        };
+        FluxDispatcher.addInterceptor(_gamesInterceptor);
+    }
+    // What the client dispatches when its list is unchanged: the same etag keeps the stored games, the
+    // interceptor adds this executable to them, and the scanner's list is rebuilt from the store.
+    FluxDispatcher.dispatch({ type: "GAMES_DATABASE_UPDATE", games: [], etag: GameStore.detectableGamesEtag });
+}
+
+function ensureGameExecutable(appId: string, exe: string, name: string) {
+    const known = GameStore.getDetectableGame(appId)?.executables?.some((executable: any) => executable.name?.toLowerCase() === exe.toLowerCase());
+    if (!known) addGameExecutable(appId, exe, name);
+}
+
+function removeGamesInterceptor() {
+    if (_gamesInterceptor) {
+        // The dispatcher hands out no remover; its interceptor list is the only way to take one back.
+        const interceptors = (FluxDispatcher as any)._interceptors as any[];
+        const index = interceptors?.indexOf(_gamesInterceptor) ?? -1;
+        if (index !== -1) interceptors.splice(index, 1);
+        _gamesInterceptor = null;
+    }
+    _addedGameExecutables.clear();
 }
 
 function showFallbackModal(appId: string, fallbackExe: string): Promise<"try" | "skip" | "cancel"> {
@@ -1292,7 +1289,9 @@ function stopVideoObserver() {
 const MARATHON_STYLE_ID = "adventurer-video-marathon-styles";
 const MARATHON_BAR_ATTR = "data-adventurer-marathon-bar";
 const MARATHON_COUNTDOWN_ATTR = "data-adventurer-marathon-countdown";
-const MARATHON_COUNTDOWN_SECONDS = 4;
+// Gap between two autoplayed videos, picked fresh for every advance so runs do not share a rhythm.
+const MARATHON_MIN_GAP_MS = 3000;
+const MARATHON_MAX_GAP_MS = 5000;
 
 let _marathonWatchedQuestId: string | null = null;
 let _marathonPendingQuestId: string | null = null;
@@ -1300,6 +1299,10 @@ let _marathonWasCompletedOnOpen = false;
 const _marathonCompletedAdvancedIds = new Set<string>();
 let _marathonCountdownInterval: ReturnType<typeof setInterval> | null = null;
 let _marathonOpenTimeout: ReturnType<typeof setTimeout> | null = null;
+
+function getMarathonGapMs(): number {
+    return MARATHON_MIN_GAP_MS + Math.random() * (MARATHON_MAX_GAP_MS - MARATHON_MIN_GAP_MS);
+}
 
 function injectMarathonStyles() {
     if (document.getElementById(MARATHON_STYLE_ID)) return;
@@ -1635,7 +1638,10 @@ function executeMarathonAdvance(nextQuest: any) {
         _marathonOpenTimeout = null;
         if (!openVideoQuestModal(nextQuest)) {
             console.warn("[Adventurer] Marathon Mode could not open next video quest:", nextQuest.id);
+            return;
         }
+        // Sent with the next video's modal open, which is when a real Play click would land.
+        pokeIdleTimer();
     }, 350);
 }
 
@@ -1662,7 +1668,11 @@ function advanceMarathonToNextVideoQuest(currentQuestId?: string | null) {
 
     const playerContainer = document.querySelector("[role='dialog'] [data-testid='discord-web-video-player-container']");
     if (!playerContainer) {
-        executeMarathonAdvance(nextQuest);
+        // No player to draw the countdown over, so the same gap passes without one.
+        _marathonOpenTimeout = setTimeout(() => {
+            _marathonOpenTimeout = null;
+            executeMarathonAdvance(nextQuest);
+        }, getMarathonGapMs());
         return;
     }
 
@@ -1675,9 +1685,11 @@ function advanceMarathonToNextVideoQuest(currentQuestId?: string | null) {
     const card = document.createElement("div");
     card.className = "adventurer-marathon-card";
 
+    const totalMs = getMarathonGapMs();
+
     const eyebrow = document.createElement("div");
     eyebrow.className = "adventurer-marathon-eyebrow";
-    eyebrow.textContent = `Up Next in ${MARATHON_COUNTDOWN_SECONDS}s`;
+    eyebrow.textContent = `Up Next in ${Math.ceil(totalMs / 1000)}s`;
 
     const ringWrap = document.createElement("div");
     ringWrap.className = "adventurer-marathon-ring-wrap";
@@ -1733,7 +1745,6 @@ function advanceMarathonToNextVideoQuest(currentQuestId?: string | null) {
     playerContainer.appendChild(overlay);
 
     const ringFg = ringWrap.querySelector(".adventurer-marathon-ring-fg") as SVGCircleElement | null;
-    const totalMs = MARATHON_COUNTDOWN_SECONDS * 1000;
     const circumference = 138.23;
     const startedAt = Date.now();
 
@@ -2718,7 +2729,6 @@ async function launchGameDebug(quest: any, forceExe?: string): Promise<boolean> 
     const appName = quest?.config?.application?.name ?? quest?.config?.messages?.gameTitle ?? quest?.config?.messages?.questName ?? appId;
 
     let exeName = `${appName}.exe`;
-    let needsPrompt = false;
 
     if (forceExe) {
         exeName = forceExe;
@@ -2737,20 +2747,6 @@ async function launchGameDebug(quest: any, forceExe?: string): Promise<boolean> 
             }
         } catch (e) {
             exeName = `${appName}.exe`;
-        }
-    }
-
-    if (needsPrompt && !forceExe) {
-        const choice = await showFallbackModal(appId, exeName);
-        if (choice === "try") {
-            patchGameStoreForApp(appId, exeName);
-            return await launchGameDebug(quest, exeName);
-        } else if (choice === "skip") {
-            toggleSkipQuest(quest.id);
-            document.querySelectorAll("article[id^='quest-tile-']").forEach(applySkipVisuals);
-            return false;
-        } else {
-            return false;
         }
     }
 
@@ -2888,10 +2884,21 @@ async function handleForceKill() {
     });
 }
 
+// Discord's IdleStore marks the account idle after 10 minutes without activity and resets that clock
+// from a 500 ms debounced listener on window for mouseup, wheel and keypress; nothing else listens for
+// wheel there. A dispatched event is untrusted, so the browser runs no default action for it and it
+// cannot scroll, and it does not bubble, so no element or React handler sees it.
+function pokeIdleTimer() {
+    if (!settings.store.idlePoke) return;
+    window.dispatchEvent(new WheelEvent("wheel", { deltaY: 100 }));
+}
+
 async function launchGame(appId: string, quest: any, forceExe?: string): Promise<boolean> {
     if (quest?.id) reportAssist(quest.id);
     if (settings.store.gameTrackingMode === "debug") {
-        return await launchGameDebug(quest, forceExe);
+        const started = await launchGameDebug(quest, forceExe);
+        if (started) pokeIdleTimer();
+        return started;
     } else {
         try {
             const body: any = { id: appId, quest, userId: getCurrentUserId() };
@@ -2909,8 +2916,7 @@ async function launchGame(appId: string, quest: any, forceExe?: string): Promise
                 if (data?.requires_confirmation && data.fallback_exe) {
                     const choice = await showFallbackModal(appId, data.fallback_exe);
                     if (choice === "try") {
-                        patchGameStoreForApp(appId, data.fallback_exe);
-                        await launchGameDebug(quest, data.fallback_exe);
+                        addGameExecutable(appId, data.fallback_exe, questAppName(quest, appId));
                         return await launchGame(appId, quest, data.fallback_exe);
                     } else if (choice === "skip") {
                         toggleSkipQuest(quest.id);
@@ -2924,6 +2930,12 @@ async function launchGame(appId: string, quest: any, forceExe?: string): Promise
                 updateBar({ error: `${res.status} — ${data?.error || "Server Error"}` });
                 return false;
             }
+
+            // The server names the stub after a listed executable. One that this client's own list does not
+            // name is added to it here, so the scanner reports the stub all the same.
+            const data = await res.json().catch(() => null);
+            if (data?.exe) ensureGameExecutable(appId, String(data.exe), data.name ?? questAppName(quest, appId));
+            pokeIdleTimer();
             return true;
         } catch (e) {
             updateBar({ error: SERVER_OFFLINE_ERROR });
@@ -4440,7 +4452,7 @@ export default definePlugin({
         }
 
         if (_debugGameQuestId || _activeDebugGame) stopGameDebug();
-        unpatchGameStore();
+        removeGamesInterceptor();
         if (!_debugGameQuestId && _serverOnline) {
             requestServer("/stop", {
                 method: "POST",

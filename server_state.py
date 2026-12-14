@@ -1,5 +1,6 @@
 import re
 import threading
+import time
 from collections import deque
 from datetime import datetime
 
@@ -31,6 +32,8 @@ _loaded_plugin_version: str | None = None
 _pending_plugin_restart: str | None = None
 
 HEARTBEAT_MISS_LIMIT = 4
+CLIENT_PRIORITY_TTL = 15.0
+_client_last_seen: dict[str, dict[str, float]] = {}
 
 _log_settings = {
     "heartbeats": False,
@@ -140,6 +143,7 @@ def _get_or_create_user(user_id: str, username: str, avatar: str | None) -> tupl
             "new_ids": set(),
             "quest_status": {},
             "plugin_version": None,
+            "active_client": None,
         }
     else:
         _users[user_id]["username"] = username
@@ -167,6 +171,7 @@ def tick_heartbeat_watchdog():
                 _active_ends_at = 0
 
             del _users[uid]
+            _client_last_seen.pop(uid, None)
             if _selected_user_id == uid:
                 _selected_user_id = None
 
@@ -297,9 +302,33 @@ def get_users() -> dict[str, dict]:
                 "last_heartbeat": u["last_heartbeat_time"],
                 "quest_count": len(u["quests"]),
                 "quest_ids": [q.get("id") for q in u["quests"] if isinstance(q, dict) and "id" in q],
-                "plugin_version": u.get("plugin_version")
+                "plugin_version": u.get("plugin_version"),
+                "client": u.get("active_client"),
             }
         return result
+
+
+def record_client_heartbeat(user_id: str, client: str = "vencord") -> bool:
+    """Record a client heartbeat for user_id and return True if the caller should stand down.
+
+    Vencord takes priority when both clients are running on the same account; Sunbird
+    stands down until Vencord stops heartbeating for CLIENT_PRIORITY_TTL seconds.
+    """
+    uid = str(user_id or "unknown")
+    norm_client = str(client or "vencord").strip().lower() or "vencord"
+    now = time.monotonic()
+    with _lock:
+        seen = _client_last_seen.setdefault(uid, {})
+        seen[norm_client] = now
+        if norm_client == "sunbird":
+            vencord_ts = seen.get("vencord")
+            if vencord_ts is not None and (now - vencord_ts) < CLIENT_PRIORITY_TTL:
+                if uid in _users:
+                    _users[uid]["active_client"] = "vencord"
+                return True
+        if uid in _users:
+            _users[uid]["active_client"] = norm_client
+        return False
 
 
 def get_all_users_quests() -> list[dict]:

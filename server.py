@@ -13,8 +13,11 @@ import requests
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 
+import recipe_store
 import server_state
 import stats_manager
+import stub_identity
+import webview_cdp
 
 # ---------------------------------------------------------------------------
 # Path helpers: resolve bundled assets (PyInstaller) and user data directory
@@ -55,7 +58,7 @@ def log_request_info():
         return
     if server_state.should_log("server"):
         server_state.log_event(f"{request.method} {request.path}")
-    if request.path not in ["/heartbeat", "/log", "/status", "/users"]:
+    if request.path not in ["/heartbeat", "/log", "/status", "/users", "/experiences/events"]:
         log.info(f"Received \033[96m{request.method} {request.path}\033[0m")
 
 
@@ -102,53 +105,77 @@ def ensure_single_instance(mutex_name: str = "Adventurer_SingleInstance_Mutex") 
 STUB_EXE = APPDATA_DIR / ("stub.exe" if sys.platform == "win32" else "stub")
 
 
-def _install_stub_if_needed():
-    """Install stub.exe to ~/.Adventurer on startup if it's missing.
+def _replace_file(source: Path, target: Path) -> None:
+    """Put a copy of source at target in one step. Game folders may hold hard links to the file that
+    is there, and writing into it would change those as well, so the old file is swapped out instead."""
+    temp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    shutil.copy2(source, temp)
+    os.replace(temp, target)
 
-    Frozen build: copies from the bundled _MEIPASS data.
-    Dev mode: attempts to build it via build_stub.py.
-    """
-    if STUB_EXE.exists():
-        log.info(f"Stub already installed at {STUB_EXE}")
+
+def _build_failure(error: BaseException) -> str:
+    """What the build script printed, which names the cause; the exception alone is only its exit status."""
+    output = getattr(error, "stderr", None) or getattr(error, "stdout", None)
+    text = (output or "").strip()
+    return text[-300:] if text else str(error)
+
+
+def _build_stub(user_id: str | None = None) -> None:
+    """Run build_stub.py, which compiles the stub when it is missing or older than stub.c and leaves
+    it alone otherwise. A failure is reported to the user; starting a game then says that the stub
+    is missing, and the next start of the server tries again."""
+    build_script = get_asset_path("build_stub.py")
+    if not build_script.exists():
+        log.warning(f"No build_stub.py found at {build_script}")
         return
+    log.info(f"Building the stub with {build_script}...")
+    server_state.log_event("Building stub executable...", user_id)
+    try:
+        result = subprocess.run(
+            [sys.executable, str(build_script)],
+            check=True, timeout=120,
+            capture_output=True, text=True,
+        )
+    except (subprocess.SubprocessError, OSError) as e:
+        log.error(f"Stub build failed: {_build_failure(e)}")
+        server_state.log_event(f"Error: Stub build failed: {_build_failure(e)}", user_id)
+        return
+    for stream in (result.stdout, result.stderr):
+        if stream.strip():
+            log.info(f"Build output: {stream.strip()}")
 
+
+def _install_stub_if_needed():
+    """Install the stub in ~/.Adventurer on startup.
+
+    Frozen build: copies it from the bundled _MEIPASS data, and swaps out an installed stub that
+    differs, which is how the stub of a new version reaches existing installs.
+    Dev mode: builds it with build_stub.py, which also renews a stub that is older than stub.c.
+    """
     stub_name = "stub.exe" if sys.platform == "win32" else "stub"
 
-    if getattr(sys, "frozen", False):
-        bundled = get_asset_path(stub_name)
-        log.info(f"Frozen build - looking for bundled stub at {bundled}")
-        if bundled.exists():
-            shutil.copy2(str(bundled), str(STUB_EXE))
-            log.info(f"Installed bundled stub to {STUB_EXE}")
-            server_state.log_event(f"Installed stub from bundle")
-        else:
-            log.error(f"Bundled stub NOT found at {bundled} - add {stub_name} to your .spec datas!")
-            server_state.log_event(f"Error: Bundled stub missing - add {stub_name} to .spec datas")
+    if not getattr(sys, "frozen", False):
+        _build_stub()
+        return
+
+    bundled = get_asset_path(stub_name)
+    if STUB_EXE.exists():
+        if not bundled.exists() or bundled.read_bytes() == STUB_EXE.read_bytes():
+            log.info(f"Stub already installed at {STUB_EXE}")
+            return
+        log.info(f"Replacing the installed stub at {STUB_EXE} with the bundled one")
+        _replace_file(bundled, STUB_EXE)
+        server_state.log_event("Updated stub from bundle")
+        return
+
+    log.info(f"Frozen build - looking for bundled stub at {bundled}")
+    if bundled.exists():
+        _replace_file(bundled, STUB_EXE)
+        log.info(f"Installed bundled stub to {STUB_EXE}")
+        server_state.log_event(f"Installed stub from bundle")
     else:
-        build_script = get_asset_path("build_stub.py")
-        log.info(f"Dev mode - stub missing, build script at {build_script} (exists: {build_script.exists()})")
-        if build_script.exists():
-            log.info("Auto-building stub...")
-            server_state.log_event("Building stub executable...")
-            try:
-                result = subprocess.run(
-                    [sys.executable, str(build_script)],
-                    check=True, timeout=120,
-                    capture_output=True, text=True,
-                )
-                if result.stdout:
-                    log.info(f"Build output: {result.stdout.strip()}")
-                if result.stderr:
-                    log.info(f"Build stderr: {result.stderr.strip()}")
-                if STUB_EXE.exists():
-                    log.info(f"Stub built successfully at {STUB_EXE}")
-                else:
-                    log.error("Build script ran but stub.exe was not created")
-            except Exception as e:
-                log.error(f"Stub auto-build failed: {e}")
-                server_state.log_event(f"Error: Stub build failed: {e}")
-        else:
-            log.warning(f"No build_stub.py found at {build_script}")
+        log.error(f"Bundled stub NOT found at {bundled} - add {stub_name} to your .spec datas!")
+        server_state.log_event("Error: Bundled stub missing - add {stub_name} to .spec datas")
 
 
 # Ensure ~/.Adventurer exists on startup
@@ -160,8 +187,14 @@ log.info(f"Fake games directory: {get_fake_games_dir()}")
 server_state.log_event(f"Data dir: {APPDATA_DIR}")
 server_state.log_event(f"Stub: {STUB_EXE} ({'found' if STUB_EXE.exists() else 'NOT found'})")
 DETECTABLE_URL = "https://discord.com/api/v10/applications/detectable"
+# The two lists the desktop client itself loads. non-games-v1 holds the browsers and helper apps,
+# which exist in neither games-v1 nor the API list.
+GAMES_V1_URL = "https://cdn.discordapp.com/detectables/games-v1.json"
+NON_GAMES_V1_URL = "https://cdn.discordapp.com/detectables/non-games-v1.json"
 
 _detectable_cache: list | None = None
+_v1_cache: dict[str, list] = {}
+_v1_cache_lock = threading.Lock()
 _running = {}
 
 
@@ -180,7 +213,40 @@ def get_detectable() -> list:
     return _detectable_cache
 
 
+def get_v1_list(url: str) -> list:
+    """Load one of the CDN detectables lists once per run. A failed download logs the cause and
+    yields an empty list, so find_app still answers from the other sources."""
+    if url in _v1_cache:
+        return _v1_cache[url]
+
+    file_name = url.rsplit("/", 1)[-1]
+    # Held across the download so parallel /run requests from several accounts fetch it once.
+    with _v1_cache_lock:
+        if url in _v1_cache:
+            return _v1_cache[url]
+        try:
+            log.info(f"Fetching {file_name} from Discord...")
+            resp = requests.get(url, timeout=10)
+            resp.raise_for_status()
+            data = resp.json()
+            if not isinstance(data, list) or not all(isinstance(app, dict) and "id" in app and "name" in app for app in data):
+                raise ValueError(f"unexpected payload ({type(data).__name__})")
+            log.info(f"Loaded {len(data)} apps from {file_name}")
+        except (requests.RequestException, ValueError) as e:
+            msg = f"Could not load {file_name} ({e}); falling back to the other detectable lists"
+            log.warning(msg)
+            server_state.log_event(f"Warning: {msg}")
+            data = []
+        _v1_cache[url] = data
+        return data
+
+
 def find_app(app_id: str) -> dict | None:
+    # The client's own lists win; the API list is only asked for ids they do not have.
+    for source in (NON_GAMES_V1_URL, GAMES_V1_URL):
+        for app in get_v1_list(source):
+            if app["id"] == app_id:
+                return app
     for app in get_detectable():
         if app["id"] == app_id:
             return app
@@ -190,24 +256,52 @@ def find_app(app_id: str) -> dict | None:
     return None
 
 
+def _is_running_from(path: Path) -> bool:
+    try:
+        return any(Path(proc.args[0]).resolve() == path.resolve() for proc in _running.values())
+    except Exception:
+        return False
+
+
+def _needs_personalised_copy(exe_path: Path, copy_name: str) -> bool:
+    """Windows stubs that are not this install's own personalised copy of the current stub are replaced
+    the next time their game starts: hard links to stub.exe from before copies got their own identity,
+    and copies of a stub that a newer version replaced. A file a stub is running from is left alone
+    until it stops."""
+    if sys.platform != "win32" or not exe_path.exists():
+        return False
+    if stub_identity.is_personalised_copy(STUB_EXE, exe_path, APPDATA_DIR / stub_identity.IDENTITY_KEY_NAME, copy_name):
+        return False
+    if _is_running_from(exe_path):
+        log.info(f"ensure_executable: a stub is still running from {exe_path}, keeping it")
+        return False
+    return True
+
+
 def ensure_executable(app_data: dict, user_id: str | None = None, force_exe: str | None = None) -> Path | None:
     name = sanitize(app_data["name"])
     log.info(f"ensure_executable: app={name!r}, force_exe={force_exe!r}")
 
+    system = None
     if force_exe:
         exe_name = force_exe
     else:
         executables = app_data.get("executables", [])
         log.info(f"ensure_executable: available executables = {executables}")
-        exe_info = next(
-            (e for e in executables if e.get("os") == "win32"),
-            None
+        # Discord on Linux recognises Windows executable names as well, so a game that has none for
+        # Linux still gets its Windows one.
+        systems = ("linux", "win32") if sys.platform.startswith("linux") else ("win32",)
+        exe_info, system = next(
+            ((e, system) for system in systems for e in executables if e.get("os") == system),
+            (None, None)
         )
         if not exe_info:
-            log.warning(f"ensure_executable: no win32 executable found for {name}")
-            server_state.log_event(f"No win32 executable found for {name}", user_id)
+            missing = " or ".join(systems)
+            log.warning(f"ensure_executable: no {missing} executable found for {name}")
+            server_state.log_event(f"No {missing} executable found for {name}", user_id)
             return None
         exe_name = exe_info["name"]
+        log.info(f"ensure_executable: using the {system} executable {exe_name!r}")
 
     exe_name = exe_name.replace(">", "")
     path_sep_split = exe_name.split('/')
@@ -217,15 +311,19 @@ def ensure_executable(app_data: dict, user_id: str | None = None, force_exe: str
     else:
         exe_name = sanitize(exe_name)
 
-    if not exe_name.lower().endswith(".exe"):
+    # A Linux executable keeps the name the detectables list gives it; every other one is a Windows name.
+    if not exe_name.lower().endswith(".exe") and system != "linux":
         exe_name += ".exe"
 
     exe_path = get_fake_games_dir() / name / exe_name
     log.info(f"ensure_executable: target exe path = {exe_path}")
     exe_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if not exe_path.exists():
-        log.info(f"ensure_executable: exe does not exist yet, checking stub at {STUB_EXE}")
+    # Tells this game's copy apart from every other one made from the same stub.
+    copy_name = str(exe_path.relative_to(get_fake_games_dir()))
+    replace = _needs_personalised_copy(exe_path, copy_name)
+    if not exe_path.exists() or replace:
+        log.info(f"ensure_executable: {'replacing' if replace else 'creating'} stub at {exe_path}, checking stub at {STUB_EXE}")
         if not STUB_EXE.exists():
             if getattr(sys, "frozen", False):
                 # In a frozen build, the stub must be pre-bundled in _MEIPASS.
@@ -234,34 +332,17 @@ def ensure_executable(app_data: dict, user_id: str | None = None, force_exe: str
                 log.info(f"ensure_executable: frozen build - looking for bundled stub at {bundled_stub} (exists: {bundled_stub.exists()})")
                 server_state.log_event(f"Looking for bundled stub at: {bundled_stub}", user_id)
                 if bundled_stub.exists():
-                    shutil.copy2(str(bundled_stub), str(STUB_EXE))
+                    _replace_file(bundled_stub, STUB_EXE)
                     log.info(f"Copied bundled stub to {STUB_EXE}")
-                    server_state.log_event("Installed bundled stub executable", user_id)
+                    server_state.log_event("Installed stub executable", user_id)
                 else:
                     msg = f"Bundled stub not found at {bundled_stub}. Add stub.exe to your .spec data files."
                     log.error(msg)
                     server_state.log_event(f"Error: {msg}", user_id)
                     raise FileNotFoundError(msg)
             else:
-                # Dev mode: attempt to auto-build the stub using build_stub.py
-                build_stub = get_asset_path("build_stub.py")
-                log.info(f"ensure_executable: dev mode - stub missing, build_stub = {build_stub} (exists: {build_stub.exists()})")
-                if build_stub.exists():
-                    log.info("Stub not found - attempting to build it automatically...")
-                    server_state.log_event("Building stub executable...", user_id)
-                    try:
-                        result = subprocess.run(
-                            [sys.executable, str(build_stub)],
-                            check=True, timeout=120,
-                            capture_output=True, text=True,
-                        )
-                        log.info(f"Stub build stdout: {result.stdout}")
-                        if result.stderr:
-                            log.info(f"Stub build stderr: {result.stderr}")
-                    except Exception as build_err:
-                        log.error(f"Auto-build of stub failed: {build_err}")
-                        server_state.log_event(f"Error: Stub auto-build failed: {build_err}", user_id)
-
+                # Dev mode: build the stub with build_stub.py
+                _build_stub(user_id)
                 if not STUB_EXE.exists():
                     msg = f"stub executable not found at {STUB_EXE}"
                     log.error(msg)
@@ -269,13 +350,18 @@ def ensure_executable(app_data: dict, user_id: str | None = None, force_exe: str
                     raise FileNotFoundError(msg)
 
         log.info(f"Copying stub executable to {exe_path}")
-        server_state.log_event(f"Created new stub for {name}", user_id)
-        try:
-            os.link(STUB_EXE, exe_path)
-            log.info(f"ensure_executable: hard-linked stub to {exe_path}")
-        except OSError:
-            shutil.copy2(STUB_EXE, exe_path)
-            log.info(f"ensure_executable: copied stub to {exe_path}")
+        server_state.log_event(f"{'Replaced' if replace else 'Created new'} stub for {name}", user_id)
+        if sys.platform == "win32":
+            # Every copy gets its own executable identity; see stub_identity.py.
+            stub_identity.write_personalised_copy(STUB_EXE, exe_path, APPDATA_DIR / stub_identity.IDENTITY_KEY_NAME, copy_name)
+            log.info(f"ensure_executable: wrote personalised stub to {exe_path}")
+        else:
+            try:
+                os.link(STUB_EXE, exe_path)
+                log.info(f"ensure_executable: hard-linked stub to {exe_path}")
+            except OSError:
+                shutil.copy2(STUB_EXE, exe_path)
+                log.info(f"ensure_executable: copied stub to {exe_path}")
     else:
         log.info(f"ensure_executable: exe already exists at {exe_path}")
 
@@ -482,7 +568,7 @@ def run():
 
     try:
         exe_path = ensure_executable(app_data, user_id, force_exe)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ValueError) as e:
         return jsonify({"error": str(e)}), 400
 
     if not exe_path:
@@ -512,7 +598,7 @@ def run():
         if quest_id:
             server_state.add_running_quest(quest_id, quest_obj, str(app_id), "running", 0, user_id=user_id)
         server_state.set_active_quest(quest_id, quest_obj, "running", 0)
-        return jsonify({"status": "launched", "name": app_data["name"]})
+        return jsonify({"status": "launched", "name": app_data["name"], "exe": exe_path.name})
 
     if not server_state.is_multi_stub_mode():
         _kill_all_running()
@@ -539,7 +625,8 @@ def run():
     log.info(msg)
     server_state.log_event(msg, user_id)
 
-    return jsonify({"status": "launched", "name": app_data["name"]})
+    # The stub's file name is what the plugin checks Discord's detectables list for.
+    return jsonify({"status": "launched", "name": app_data["name"], "exe": exe_path.name})
 
 
 def get_quest_app_id(quest: dict) -> str | None:
@@ -653,6 +740,20 @@ def active():
 def detectable():
     data = get_detectable()
     return jsonify({"count": len(data), "apps": [{"id": a["id"], "name": a["name"]} for a in data]})
+
+
+@app.route("/app_exe/<app_id>", methods=["GET"])
+def app_exe(app_id: str):
+    app_data = find_app(str(app_id))
+    if not app_data:
+        return jsonify({"error": "app not found"}), 404
+    executables = app_data.get("executables", [])
+    systems = ("linux", "win32") if sys.platform.startswith("linux") else ("win32",)
+    exe_info = next((e for s in systems for e in executables if e.get("os") == s), None)
+    exe_name = exe_info.get("name") if exe_info else None
+    if exe_name:
+        exe_name = exe_name.replace(">", "")
+    return jsonify({"id": str(app_id), "name": app_data.get("name"), "exe": exe_name})
 
 
 @app.route("/stop", methods=["POST"])
@@ -787,7 +888,7 @@ def start_quest():
 
     try:
         exe_path = ensure_executable(app_data, user_id)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ValueError) as e:
         return jsonify({"error": str(e)}), 400
 
     if not exe_path:
@@ -917,9 +1018,24 @@ def heartbeat():
     user_id = body.get("userId", "unknown")
     username = body.get("username", "Unknown User")
     avatar = body.get("avatar")
+    client = str(body.get("client") or "vencord").strip().lower()
 
     if not isinstance(quests, list):
         return jsonify({"error": "quests must be an array"}), 400
+
+    stand_down = server_state.record_client_heartbeat(user_id, client)
+    if stand_down:
+        return jsonify({
+            "status": "ok",
+            "count": len(quests),
+            "stand_down": True,
+            "auto_complete_enabled": False,
+            "skipped_quest_ids": server_state.get_skipped_quests(),
+            "multi_stub_mode": server_state.is_multi_stub_mode(),
+            "running_quest_ids": list(server_state.get_running_quests(user_id).keys()),
+            "priority_quest_id": None,
+            "priority_seq": 0,
+        })
 
     skipped_from_plugin = body.get("skippedQuests")
     if skipped_from_plugin is not None and isinstance(skipped_from_plugin, list):
@@ -932,6 +1048,7 @@ def heartbeat():
 
     plugin_version = body.get("pluginVersion") or body.get("plugin_version")
     server_state.set_quests(user_id, username, avatar, quests, plugin_version=plugin_version)
+    server_state.record_client_heartbeat(user_id, client)
 
     _prune_dead_running()
     running_map = server_state.get_running_quests(user_id)
@@ -943,10 +1060,10 @@ def heartbeat():
                 _stop_single_running_quest(r_qid, user_id)
                 server_state.log_event(f"Completed & stopped stub: {server_state._get_quest_name(q_obj)}", user_id)
 
-    log.info(f"Heartbeat from \033[96m{username} ({user_id})\033[0m: {len(quests)} quests")
+    log.info(f"Heartbeat from \033[96m{username} ({user_id}) [{client}]\033[0m: {len(quests)} quests")
 
     if server_state.should_log("heartbeats"):
-        server_state.log_event(f"Heartbeat synchronized ({len(quests)} quests active/queued)", user_id)
+        server_state.log_event(f"Heartbeat synchronized [{client}] ({len(quests)} quests active/queued)", user_id)
 
     selected_uid = server_state.get_selected_user_id()
     is_active_user = (not selected_uid) or (str(user_id) == str(selected_uid))
@@ -955,6 +1072,7 @@ def heartbeat():
     return jsonify({
         "status": "ok",
         "count": len(quests),
+        "stand_down": False,
         "auto_complete_enabled": effective_auto,
         "skipped_quest_ids": server_state.get_skipped_quests(),
         "multi_stub_mode": server_state.is_multi_stub_mode(),
@@ -962,6 +1080,76 @@ def heartbeat():
         "priority_quest_id": priority_qid,
         "priority_seq": priority_seq,
     })
+
+
+@app.route("/recipes", methods=["GET", "POST"])
+def recipes_route():
+    if request.method == "GET":
+        app_id = request.args.get("applicationId")
+        return jsonify({"ok": True, "recipes": recipe_store.list_recipes(app_id)})
+    body = request.get_json(silent=True) or {}
+    recipe_data = body.get("recipe", body)
+    result = recipe_store.save_recipe(recipe_data)
+    status = 200 if result.get("ok") else 400
+    return jsonify(result), status
+
+
+@app.route("/recipes/<path:identifier>", methods=["GET", "DELETE"])
+def recipe_item_route(identifier: str):
+    if request.method == "GET":
+        result = recipe_store.load_recipe(identifier)
+        return jsonify(result), (200 if result.get("ok") else 404)
+    result = recipe_store.delete_recipe(identifier)
+    return jsonify(result), (200 if result.get("ok") else 404)
+
+
+@app.route("/fetch_attachment", methods=["POST"])
+def fetch_attachment_route():
+    body = request.get_json(silent=True) or {}
+    url = body.get("url")
+    if not url:
+        return jsonify({"ok": False, "status": 0, "error": "Missing url"}), 400
+    result = recipe_store.fetch_attachment_text(str(url))
+    return jsonify(result), (200 if result.get("ok") else 400)
+
+
+@app.route("/experiences/script", methods=["POST", "DELETE"])
+def experiences_script_route():
+    if request.method == "DELETE":
+        webview_cdp.manager.clear_script()
+        return jsonify({"ok": True})
+    body = request.get_json(silent=True) or {}
+    script = body.get("script")
+    cdp_port = body.get("cdpPort")
+    if not isinstance(script, str) or not script.strip():
+        return jsonify({"ok": False, "error": "Missing script"}), 400
+    status = webview_cdp.manager.set_script(script, cdp_port=cdp_port)
+    return jsonify({"ok": True, **status})
+
+
+@app.route("/experiences/message", methods=["POST"])
+def experiences_message_route():
+    body = request.get_json(silent=True) or {}
+    payload = body.get("payload")
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "error": "Missing payload object"}), 400
+    result = webview_cdp.manager.post_message(payload)
+    return jsonify(result)
+
+
+@app.route("/experiences/events", methods=["GET"])
+def experiences_events_route():
+    try:
+        cursor = int(request.args.get("cursor", 0))
+    except ValueError:
+        cursor = 0
+    events, new_cursor = webview_cdp.manager.get_events(cursor)
+    return jsonify({"ok": True, "events": events, "cursor": new_cursor})
+
+
+@app.route("/experiences/status", methods=["GET"])
+def experiences_status_route():
+    return jsonify({"ok": True, **webview_cdp.manager.get_status()})
 
 
 @app.route("/users", methods=["GET"])

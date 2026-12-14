@@ -9,6 +9,7 @@ Have questions or want to share experiences? [Join our Discord!](https://discord
 ## Features
 - Freely tab out of and autoplay all available video quests
 - Window focus spoof so Discord's tab-out detection never sees quest tab-outs
+- Idle timer reset whenever a quest video or game starts, so long sessions stay online
 - Watch mobile video quests on desktop
 - Spoof game exes for play quests
 - One click experience quests with ESP, minimap, and adaptive learning capabilities
@@ -67,13 +68,14 @@ Have questions or want to share experiences? [Join our Discord!](https://discord
 5. Reload Discord
 6. **Optional (highly recommended):** For the companion app, download [Python >=3.7](https://www.python.org/downloads/)
 7. Install requirements
-    ```bash
+   ```bash
    pip install -r requirements.txt
-    ```
-8. Start the companion app
-    ```bash
+   ```
+8. For game quests, the companion app compiles a small stub program on its first start. That needs a C compiler: the system's `cc` on Linux, or [Zig](https://ziglang.org/download/) on any platform (`pip install ziglang`)
+9. Start the companion app
+   ```bash
    python server.py
-    ```
+   ```
 
 ## Planned Features
 - Better log output management
