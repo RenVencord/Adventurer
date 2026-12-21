@@ -26,6 +26,12 @@ import {
     RecipeAccessory,
     renderRecipeAccessory
 } from "./components/RecipeAccessory";
+import "./questHome/nativeQuestHome.css";
+import "./questHome/questHomePopout.css";
+import { CustomQuestHome } from "./questHome/CustomQuestHome";
+import { openQuestHomeOnboardingModal } from "./questHome/QuestHomeOnboardingModal";
+
+const _questHomeWrapperCache = new WeakMap<React.ComponentType<any>, React.ComponentType<any>>();
 
 const QuestStore = findStoreLazy("QuestStore");
 const RunningGameStore = findStoreLazy("RunningGameStore");
@@ -203,6 +209,17 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Automatically attempt to claim quest rewards upon completion",
         default: true
+    },
+    customQuestHome: {
+        type: OptionType.BOOLEAN,
+        description: "Replace Discord's native Quest Home with Adventurer's redesigned Quest Home (preserves the classic layout, filters, and sorting)",
+        default: true
+    },
+    customQuestHomeOnboarded: {
+        type: OptionType.BOOLEAN,
+        description: "Internal flag tracking whether the Quest Home redesign onboarding modal has been shown",
+        default: false,
+        hidden: true
     },
     enableVideoTabOut: {
         type: OptionType.BOOLEAN,
@@ -3916,6 +3933,42 @@ export default definePlugin({
     RecipeAccessory,
     renderRecipeAccessory,
 
+    getQuestHomeComponent(NativeQuestHome: React.ComponentType<any>) {
+        let wrapped = _questHomeWrapperCache.get(NativeQuestHome);
+        if (!wrapped) {
+            wrapped = function AdventurerQuestHomeWrapper(props: { topLevelRoute?: boolean }) {
+                const { customQuestHome, customQuestHomeOnboarded } = settings.use([
+                    "customQuestHome",
+                    "customQuestHomeOnboarded",
+                ]);
+                const promptedRef = React.useRef(false);
+
+                React.useEffect(() => {
+                    if (promptedRef.current) return;
+                    if (!customQuestHome && !customQuestHomeOnboarded) {
+                        promptedRef.current = true;
+                        openQuestHomeOnboardingModal({
+                            onAccept: () => {
+                                settings.store.customQuestHome = true;
+                                settings.store.customQuestHomeOnboarded = true;
+                            },
+                            onKeepNative: () => {
+                                settings.store.customQuestHome = false;
+                                settings.store.customQuestHomeOnboarded = true;
+                            },
+                        });
+                    }
+                }, [customQuestHome, customQuestHomeOnboarded]);
+
+                return customQuestHome
+                    ? <CustomQuestHome {...props} NativeQuestHome={NativeQuestHome} />
+                    : <NativeQuestHome {...props} />;
+            };
+            _questHomeWrapperCache.set(NativeQuestHome, wrapped);
+        }
+        return wrapped;
+    },
+
     shouldShowBar(quest: any) {
         if (settings.store.barHidden) return false;
 
@@ -3965,6 +4018,13 @@ export default definePlugin({
             replacement: {
                 match: /(\(0,(\i)\.jsxs\)\(\i\.\i,\{className:\i\.\i,direction:"horizontal",align:"center",gap:16,children:\[)(?=\(0,\i\.jsxs\)\("div",\{className:\i\.\i,children:\[\(0,\i\.jsx\)\(\i\.\i,\{variant:"text-sm\/semibold")/,
                 replace: "$1(0,$2.jsx)($self.QuestVolume,{}),"
+            }
+        },
+        {
+            find: '"quest-home-hero-banner"',
+            replacement: {
+                match: /([a-zA-Z0-9_$]+)\.d\(([a-zA-Z0-9_$]+),\{default:\(\)=>([a-zA-Z0-9_$]+)\}\)/,
+                replace: "$1.d($2,{default:()=>$self.getQuestHomeComponent($3)})"
             }
         }
     ],
