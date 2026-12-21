@@ -1,7 +1,7 @@
 import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption, sendBotMessage } from "@api/Commands";
 import { definePluginSettings } from "@api/Settings";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
-import { FluxDispatcher, OAuth2AuthorizeModal, openModal, UserStore, React, RestAPI, closeAllModals } from "@webpack/common";
+import { FluxDispatcher, NavigationRouter, OAuth2AuthorizeModal, openModal, UserStore, React, RestAPI, closeAllModals } from "@webpack/common";
 import { find, findStoreLazy, findByProps } from "@webpack";
 import { Button } from "@components/Button";
 import { showToast } from "@webpack/common";
@@ -3451,21 +3451,47 @@ async function fetchAndProcess() {
     const claimable = all.filter(isQuestClaimable);
     if (claimable.length > 0) {
         showToastSafe({ message: `Claiming ${claimable.length} reward(s)...`, type: ToastType.MESSAGE, id: toastGenId(), options: { duration: 3000 } });
+        let captchaDeferrals = 0;
+        let alreadyClaimed = 0;
         for (const q of claimable) {
             try {
-                await RestAPI.post({
-                    url: `/quests/${q.id}/claim-reward`,
-                    body: { platform: 0, location: 11 }
-                });
+                const res = await postClaimReward(q);
+                dispatchClaimSuccess(q.id, res?.body?.claimed_at, res?.body?.entitlements);
             } catch (e: any) {
-                if (e?.status === 404 || (e?.status === 400 && !e?.body?.captcha_key)) {
-                    await RestAPI.post({
-                        url: `/quests/${q.id}/reward-code`,
-                        body: { platform: 0, location: 11 }
+                if (isAlreadyClaimedError(e)) {
+                    dispatchClaimSuccess(q.id, null, undefined);
+                    alreadyClaimed++;
+                } else if (isCaptchaClaimError(e)) {
+                    // Discord serves a captcha popup; it settles (or fails) on
+                    // its own. Leaving this one for the button/quest page
+                    // keeps the burst from feeding the risk engine.
+                    captchaDeferrals++;
+                } else if (e?.status === 404 || (e?.status === 400 && !e?.body?.captcha_key)) {
+                    // Discord fetches reward codes with GET, no body
+                    await RestAPI.get({
+                        url: `/quests/${q.id}/reward-code`
                     }).catch(() => { });
                 }
             }
-            await sleep(800);
+            // Randomized gap between claims; a fixed rapid burst looks like
+            // API abuse and invites captcha challenges on the next claims.
+            await sleep(1500 + Math.floor(Math.random() * 2500));
+        }
+        if (alreadyClaimed > 0) {
+            showToastSafe({
+                message: `${alreadyClaimed} reward(s) were already claimed.`,
+                type: ToastType.MESSAGE,
+                id: toastGenId(),
+                options: { duration: 4000 }
+            });
+        }
+        if (captchaDeferrals > 0) {
+            showToastSafe({
+                message: `${captchaDeferrals} reward(s) need a captcha. Solve them on the quest page or with the Claim Reward button.`,
+                type: ToastType.FAILURE,
+                id: toastGenId(),
+                options: { duration: 6000 }
+            });
         }
     }
 
@@ -3520,6 +3546,101 @@ async function fetchAndProcess() {
 
 function isQuestClaimable(quest: any): boolean {
     return !!quest?.userStatus?.completedAt && !quest?.userStatus?.claimedAt;
+}
+
+// Discord's own claim request sends these attribution fields alongside
+// platform/location. Its HTTP layer also auto-opens Discord's hCaptcha popup
+// and retries with the solved token when the server answers 400 with a
+// captcha_key. Requests without the sealed fields look like API abuse and
+// get challenged far more often, so always send them.
+function claimRewardBody(quest: any) {
+    return {
+        platform: 0,
+        location: 11,
+        metadata_sealed: null,
+        traffic_metadata_sealed: quest?.trafficMetadataSealed ?? null
+    };
+}
+
+// True when a claim failed because Discord served a captcha challenge that
+// was not completed (hCaptcha passively failed, or the popup was closed).
+// Discord's HTTP layer handles the popup itself; the promise only settles
+// once that flow finishes.
+function isCaptchaClaimError(e: any): boolean {
+    if (e?.body?.captcha_key) return true;
+    const errStr = String(e?.message || e);
+    return /captcha/i.test(errStr) || errStr.includes("cancelled");
+}
+
+// Discord rejects duplicate claims with 403 code 260010 ("User has already
+// claimed a reward for the given quest").
+function isAlreadyClaimedError(e: any): boolean {
+    return e?.status === 403 &&
+        (e?.body?.code === 260010 || String(e?.body?.message || "").includes("already claimed"));
+}
+
+// The plugin claims through raw REST, which bypasses Discord's claim action,
+// so nothing dispatches QUESTS_CLAIM_REWARD_SUCCESS and the quest store keeps
+// reporting the quest as claimable until the next /quests/@me fetch. The bar
+// would keep showing Claim Reward and a second click would hit the server's
+// already-claimed rejection. Dispatch the update the store's reducer expects:
+// entitlements.claimedAt sets userStatus.claimedAt, items must be non-empty
+// because the reducer indexes items[0].
+function dispatchClaimSuccess(questId: string, claimedAt?: string | null, entitlements?: any[]) {
+    try {
+        FluxDispatcher.dispatch({
+            type: "QUESTS_CLAIM_REWARD_SUCCESS",
+            questId,
+            entitlements: {
+                claimedAt: claimedAt ?? new Date().toISOString(),
+                items: entitlements?.length ? entitlements : [{}],
+                errors: []
+            }
+        });
+    } catch (e) {
+        console.warn("[Adventurer] Failed to update quest store after claim:", e);
+    }
+}
+
+const CLAIM_RATE_LIMIT_MAX_WAIT_MS = 15000;
+
+// POSTs the claim, honoring a 429's retry_after: a streak of captcha-backed
+// claims trips Discord's rate limiter (observed retry_after ~5s after seven
+// rapid claims), and the HTTP layer does not wait these out for
+// plugin-issued REST calls. Waits the server-indicated time and retries once.
+async function postClaimReward(quest: any): Promise<any> {
+    try {
+        return await RestAPI.post({
+            url: `/quests/${quest.id}/claim-reward`,
+            body: claimRewardBody(quest)
+        });
+    } catch (e: any) {
+        if (e?.status !== 429) throw e;
+        const retryAfterMs = Math.min((Number(e?.body?.retry_after) || 5) * 1000 + 500, CLAIM_RATE_LIMIT_MAX_WAIT_MS);
+        console.warn(`[Adventurer] Claim rate limited, retrying in ${Math.round(retryAfterMs)}ms`);
+        await sleep(retryAfterMs);
+        return await RestAPI.post({
+            url: `/quests/${quest.id}/claim-reward`,
+            body: claimRewardBody(quest)
+        });
+    }
+}
+
+// Opens Discord's quest page. transitionTo is the exact call Discord's own
+// sidebar Quests button makes, so it works from every route. (The old
+// history-module lookup, findByProps("push", "replace", "goBack"), matches
+// nothing on current clients and always fell through to DOM/URL fallbacks.)
+function openQuestHome() {
+    try {
+        NavigationRouter.transitionTo("/quest-home");
+    } catch (err) {
+        console.warn("[Adventurer] transitionTo failed, falling back to DOM anchor:", err);
+        // Only match Discord's own sidebar link, never the plugin's bar anchor
+        // (marked with data-adventurer-anchor, clicking it would recurse).
+        const domNode = document.querySelector('a[href="/quest-home"]:not([data-adventurer-anchor])') as HTMLElement | null;
+        if (domNode) domNode.click();
+        else window.open("https://discord.com/quest-home", "_blank");
+    }
 }
 
 function AutoCompleteButton({ onClick, disabled }: { onClick: () => void; disabled: boolean; }) {
@@ -4187,27 +4308,34 @@ export default definePlugin({
             setClaimState("claiming");
 
             let resultSuccess = false;
+            let resultAlreadyClaimed = false;
             let resultError: any = null;
 
             const claimPromise = (async () => {
                 try {
-                    await RestAPI.post({
-                        url: `/quests/${liveQuest.id}/claim-reward`,
-                        body: { platform: 0, location: 11 }
-                    });
+                    const res = await postClaimReward(liveQuest);
+                    dispatchClaimSuccess(liveQuest.id, res?.body?.claimed_at, res?.body?.entitlements);
                     resultSuccess = true;
                 } catch (e: any) {
-                    const errStr = String(e?.message || e);
-                    if (errStr.includes("Captcha") || errStr.includes("cancelled")) {
+                    if (isAlreadyClaimedError(e)) {
+                        // A previous attempt (or the quest page) already claimed
+                        // this reward; sync the store and treat it as done.
+                        dispatchClaimSuccess(liveQuest.id, null, undefined);
+                        resultSuccess = true;
+                        resultAlreadyClaimed = true;
+                        return;
+                    }
+
+                    if (isCaptchaClaimError(e)) {
                         resultError = e;
                         return;
                     }
 
                     if (e?.status === 404 || (e?.status === 400 && !e?.body?.captcha_key)) {
                         try {
-                            await RestAPI.post({
-                                url: `/quests/${liveQuest.id}/reward-code`,
-                                body: { platform: 0, location: 11 }
+                            // Discord fetches reward codes with GET, no body
+                            await RestAPI.get({
+                                url: `/quests/${liveQuest.id}/reward-code`
                             });
                             resultSuccess = true;
                         } catch (e2: any) {
@@ -4219,11 +4347,14 @@ export default definePlugin({
                 }
             })();
 
+            // The promise stays pending while Discord's own hCaptcha popup is
+            // open; it only settles after the popup flow finishes (solved
+            // claims are retried internally by Discord's HTTP layer).
             await Promise.all([claimPromise.catch(() => { }), sleep(800)]);
 
             if (resultSuccess) {
                 showToastSafe({
-                    message: "Reward claimed!",
+                    message: resultAlreadyClaimed ? "Reward was already claimed - all synced!" : "Reward claimed!",
                     type: ToastType.SUCCESS,
                     id: toastGenId(),
                     options: { duration: 3000 }
@@ -4231,16 +4362,24 @@ export default definePlugin({
                 setClaimState("idle");
             } else {
                 if (resultError) {
-                    const errStr = String(resultError?.message || resultError);
-                    if (errStr.includes("Captcha") || errStr.includes("cancelled")) {
-                        console.log("[Adventurer] Claim reward fallback captcha cancelled.");
-                    } else {
-                        console.error("[Adventurer] Failed to claim reward:", resultError);
+                    console.error("[Adventurer] Failed to claim reward:", resultError);
+                    if (isCaptchaClaimError(resultError)) {
                         showToastSafe({
-                            message: "Failed to claim reward — check console",
+                            message: "Discord required a captcha for this claim. Solve (or don't close) the popup, then press Claim Reward again.",
                             type: ToastType.FAILURE,
                             id: toastGenId(),
-                            options: { duration: 4000 }
+                            options: { duration: 6000 }
+                        });
+                    } else {
+                        const serverMsg = resultError?.body?.message;
+                        const serverCode = resultError?.body?.code;
+                        showToastSafe({
+                            message: serverMsg
+                                ? `Discord rejected the claim (code ${serverCode ?? "?"}): ${serverMsg}`
+                                : "Failed to claim reward — check console",
+                            type: ToastType.FAILURE,
+                            id: toastGenId(),
+                            options: { duration: 5000 }
                         });
                     }
                 }
@@ -4326,21 +4465,11 @@ export default definePlugin({
                                 </span>
                                 <a
                                     href="/quest-home"
+                                    data-adventurer-anchor="true"
                                     onClick={(e) => {
                                         e.preventDefault();
                                         e.stopPropagation();
-                                        try {
-                                            const router = findByProps("push", "replace", "goBack");
-                                            if (router && router.push) {
-                                                router.push("/quest-home");
-                                            } else {
-                                                throw new Error("Router undefined");
-                                            }
-                                        } catch (err) {
-                                            const domNode = document.querySelector('a[href="/quest-home"]') as HTMLElement;
-                                            if (domNode) domNode.click();
-                                            else window.open("https://discord.com/quest-home", "_blank");
-                                        }
+                                        openQuestHome();
                                     }}
                                     style={{
                                         display: "block",
