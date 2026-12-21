@@ -1,0 +1,368 @@
+/* Minimal styling for Sort/Filter popout menus and fallback CTA states inside CustomQuestHome.
+ * Uses Discord's own semantic theme tokens so it adapts cleanly across all themes. */
+.adv-qh-popout-anchor {
+    position: relative;
+    display: inline-flex;
+}
+
+.adv-qh-popout-positioned {
+    position: absolute;
+    top: calc(100% + 8px);
+    right: 0;
+    z-index: 1002;
+}
+
+.adv-qh-popout-above {
+    top: auto;
+    bottom: calc(100% + 8px);
+}
+
+/* Fallback styles mirroring Discord's native .popout__S_k8m / .groupDivider_m3psIG / checkbox classes
+ * so the popouts stay identical even if Discord removes those modules later. */
+.adv-qh-popout-surface {
+    background-color: var(--background-surface-high, #2b2d31);
+    border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+    border-radius: var(--radius-sm, 8px);
+    box-shadow: var(--shadow-high, 0 8px 24px rgba(0, 0, 0, 0.45));
+    box-sizing: border-box;
+    padding: var(--space-16, 16px);
+    width: 242px;
+}
+
+.adv-qh-popout-heading {
+    margin-bottom: var(--space-16, 16px);
+    color: var(--text-subtle, #b5bac1);
+}
+
+.adv-qh-checkbox-group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-16, 16px);
+    padding: var(--space-8, 8px) 0 var(--space-4, 4px);
+}
+
+.adv-qh-checkbox-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: var(--space-12, 12px);
+    width: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    text-align: left;
+    color: var(--text-strong, #f2f3f5);
+}
+
+.adv-qh-checkbox-box {
+    width: 20px;
+    height: 20px;
+    flex: 0 0 20px;
+    box-sizing: border-box;
+    border-radius: var(--radius-xs, 4px);
+    border: 1px solid var(--checkbox-border-default, rgba(255, 255, 255, 0.25));
+    background-color: var(--checkbox-background-default, transparent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--checkbox-icon-active, #fff);
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.adv-qh-checkbox-row:hover .adv-qh-checkbox-box {
+    background-color: var(--checkbox-background-hover, rgba(255, 255, 255, 0.08));
+    border-color: var(--checkbox-border-hover, rgba(255, 255, 255, 0.4));
+}
+
+.adv-qh-checkbox-row[aria-checked="true"] .adv-qh-checkbox-box {
+    background-color: var(--checkbox-background-selected-default, #5865f2);
+    border-color: var(--checkbox-border-selected-default, #5865f2);
+}
+
+.adv-qh-radio-circle {
+    width: 20px;
+    height: 20px;
+    flex: 0 0 20px;
+    box-sizing: border-box;
+    border-radius: 50%;
+    border: 1.5px solid var(--checkbox-border-default, rgba(255, 255, 255, 0.35));
+    background-color: transparent;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.adv-qh-checkbox-row:hover .adv-qh-radio-circle {
+    border-color: var(--text-strong, #f2f3f5);
+}
+
+.adv-qh-checkbox-row[aria-selected="true"] .adv-qh-radio-circle {
+    border-color: var(--checkbox-background-selected-default, #5865f2);
+}
+
+.adv-qh-radio-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background-color: var(--checkbox-background-selected-default, #5865f2);
+}
+
+.adv-qh-popout-divider {
+    background-color: var(--border-subtle, rgba(255, 255, 255, 0.08));
+    border: none;
+    height: 1px;
+    margin: var(--space-12, 12px) calc(var(--space-8, 8px) * -1) var(--space-16, 16px) calc(var(--space-8, 8px) * -1);
+}
+
+.adv-qh-submit-wrapper {
+    margin: calc(var(--space-8, 8px) * -1);
+}
+
+.adv-qh-popout {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 1002;
+    min-width: 210px;
+    padding: 8px;
+    border-radius: var(--radius-md, 8px);
+    background: var(--background-surface-overlay, var(--background-floating, #1e1f22));
+    border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+    box-shadow: var(--shadow-high, 0 8px 24px rgba(0, 0, 0, 0.45));
+    box-sizing: border-box;
+}
+
+.adv-qh-popout-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 8px;
+    border: 0;
+    border-radius: var(--radius-xs, 4px);
+    background: transparent;
+    color: var(--text-default, #dbdee1);
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 18px;
+    text-align: left;
+    cursor: pointer;
+    box-sizing: border-box;
+}
+
+.adv-qh-popout-item:hover {
+    background: var(--background-mod-subtle, rgba(255, 255, 255, 0.08));
+}
+
+.adv-qh-filter-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--brand-500, #5865f2);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+}
+
+.adv-qh-progress-bar {
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    overflow: hidden;
+    margin-top: 6px;
+}
+
+.adv-qh-progress-fill {
+    height: 100%;
+    background: var(--brand-500, #5865f2);
+    transition: width 0.2s ease;
+}
+
+.adv-qh-empty {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 48px 24px;
+    text-align: center;
+    color: var(--text-muted, #949ba4);
+}
+
+/* Faithful reward tile & circular progress ring geometry */
+.adv-qh-reward-box {
+    width: 80px;
+    height: 80px;
+    min-width: 80px;
+    border-radius: 9.412px;
+    overflow: hidden;
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    box-shadow: rgba(0, 0, 0, 0.24) 6px 12px 32px;
+}
+
+.adv-qh-reward-box-ring {
+    width: 64px;
+    height: 64px;
+    min-width: 64px;
+    border-radius: 50%;
+    overflow: hidden;
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--background-base-lower, #1e1f22);
+}
+
+.adv-qh-reward-media {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.adv-qh-progress-ring {
+    position: relative;
+    width: 80px;
+    height: 80px;
+    min-width: 80px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.adv-qh-progress-ring-svg {
+    position: absolute;
+    inset: 0;
+    width: 80px;
+    height: 80px;
+    transform: rotate(-90deg);
+    pointer-events: none;
+}
+
+.adv-qh-progress-overlay {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: rgba(0, 0, 0, 0.6);
+    color: var(--white, #fff);
+    font-size: 18px;
+    font-weight: 600;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+    pointer-events: none;
+}
+
+.questTile_e8rJ7m:hover .adv-qh-progress-overlay {
+    opacity: 1;
+}
+
+/* Onboarding modal (matches native Discord Mana changelog modal) */
+.adv-qh-onboarding-graphic {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.adv-qh-onboarding-logo {
+    width: 84px;
+    height: 84px;
+    border-radius: 20px;
+    object-fit: contain;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    display: block;
+}
+
+.adv-qh-onboarding-list {
+    margin: 0;
+    padding: 0 0 0 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    color: var(--text-default, #dbdee1);
+    line-height: 1.45;
+}
+
+.adv-qh-eyebrow {
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 14px;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    color: var(--text-muted, #949ba4);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.adv-qh-inline-orb {
+    width: 14px;
+    height: 14px;
+    display: inline-block;
+    flex-shrink: 0;
+    color: var(--text-strong, #f2f3f5);
+    position: relative;
+    top: 0;
+    margin-inline-end: 0;
+}
+
+.adv-qh-multiplier-pill {
+    display: inline-flex;
+    align-items: center;
+    flex-direction: row;
+    justify-content: center;
+    column-gap: var(--space-4, 4px);
+    height: 20px;
+    padding-inline: var(--space-6, 6px) var(--space-8, 8px);
+    border-radius: var(--radius-lg, 12px);
+    backdrop-filter: blur(12px);
+    background:
+        linear-gradient(90deg, var(--expressive-gradient-nitro-pink-start, #8547c6), var(--expressive-gradient-nitro-pink-end, #b845c1) 120%),
+        linear-gradient(90deg, var(--expressive-gradient-nitro-pink-start, #8547c6), var(--expressive-gradient-nitro-pink-end, #b845c1) 120%),
+        var(--background-base-lower, #1e1f22);
+    color: var(--white, #fff);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.adv-qh-multiplier-pill svg {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+}
+
+.adv-qh-subtitle-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+}
+
+.adv-qh-description-clamp {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    line-height: 1.35;
+}

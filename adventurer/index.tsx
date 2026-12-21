@@ -478,6 +478,11 @@ let _lastPrioritySeq = 0;
 let _priorityQuestId: string | null = null;
 const SERVER_OFFLINE_ERROR = "Failed to find server — is it running?";
 
+function formatServerError(status: number, data?: any): string {
+    if (status === 0) return "Server Disconnected";
+    return `${status} — ${data?.error || "Server Error"}`;
+}
+
 function normalizeQuest(q: any): boolean {
     if (!q?.config?.taskConfigV2?.tasks) return false;
     const tasks = q.config.taskConfigV2.tasks;
@@ -1107,12 +1112,11 @@ async function sendHeartbeat(force = false) {
             _serverOnline = false;
             _heartbeatFailureCount++;
             if (_heartbeatFailureCount >= 2 && settings.store.gameTrackingMode === "server") {
+                let data: any;
                 try {
-                    const data = await res.json();
-                    updateBar({ error: `${res.status} — ${data?.error || "Server Error"}` });
-                } catch {
-                    updateBar({ error: `${res.status} — Server Error` });
-                }
+                    data = await res.json();
+                } catch { }
+                updateBar({ error: formatServerError(res.status, data) });
             }
             return false;
         }
@@ -2982,7 +2986,7 @@ async function launchGame(appId: string, quest: any, forceExe?: string): Promise
                     }
                 }
 
-                updateBar({ error: `${res.status} — ${data?.error || "Server Error"}` });
+                updateBar({ error: formatServerError(res.status, data) });
                 return false;
             }
 
