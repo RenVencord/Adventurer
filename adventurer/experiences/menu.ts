@@ -148,7 +148,7 @@ export function buildMenuScript(options: MenuOptions): string {
     }
 
     function broadcastMessage(msg) {
-        window.postMessage(msg, "*");
+        try { window.postMessage(msg, "*"); } catch (err) {}
         try {
             var iframes = document.querySelectorAll("iframe");
             for (var i = 0; i < iframes.length; i++) {
@@ -236,8 +236,13 @@ export function buildMenuScript(options: MenuOptions): string {
             state.timerId = null;
         }
 
-        if (manual) {
+        // The state must always leave "recording" here, whatever the caller:
+        // a stale "recording" state is what let re-broadcasts self-trigger.
+        if (state.recordingState === "recording") {
             state.recordingState = "incomplete";
+        }
+
+        if (manual) {
             broadcastMessage({ [TAG]: true, type: "STOP_RECIPE_RECORDING" });
         }
 
@@ -736,7 +741,9 @@ export function buildMenuScript(options: MenuOptions): string {
         }
 
         if (d.type === "RESET_RECIPE_RECORDING") {
-            resetRecordingSession();
+            // Guarded: resetRecordingSession broadcasts RESET, which self-delivers
+            // through window.postMessage; without the state check that is an echo loop.
+            if (state.recordingState !== "idle") resetRecordingSession();
             return;
         }
 
@@ -745,10 +752,9 @@ export function buildMenuScript(options: MenuOptions): string {
                 if (typeof d.esp === "boolean") { state.esp = d.esp; if (switchRenders.esp) switchRenders.esp(d.esp); }
                 if (typeof d.minimap === "boolean") { state.minimap = d.minimap; if (switchRenders.minimap) switchRenders.minimap(d.minimap); }
                 if (typeof d.autoComplete === "boolean") { state.autoComplete = d.autoComplete; if (switchRenders.autoComplete) switchRenders.autoComplete(d.autoComplete); }
-                if (typeof d.recording === "boolean") {
-                    if (d.recording && state.recordingState !== "recording") startRecordingSession();
-                    else if (!d.recording && state.recordingState === "recording") stopRecordingSession(false);
-                }
+                // No recording branch: the menu itself broadcasts menu_state with a
+                // recording flag, which self-delivers via window.postMessage; acting
+                // on it here is a self-sustaining echo loop (see stopRecordingSession).
             } else if (d.type === "state" && typeof d.enabled === "boolean") {
                 state.esp = d.enabled;
                 if (switchRenders.esp) switchRenders.esp(d.enabled);
@@ -800,10 +806,6 @@ export function buildMenuScript(options: MenuOptions): string {
                 if (typeof opts.esp === "boolean") { state.esp = opts.esp; if (switchRenders.esp) switchRenders.esp(opts.esp); }
                 if (typeof opts.minimap === "boolean") { state.minimap = opts.minimap; if (switchRenders.minimap) switchRenders.minimap(opts.minimap); }
                 if (typeof opts.autoComplete === "boolean") { state.autoComplete = opts.autoComplete; if (switchRenders.autoComplete) switchRenders.autoComplete(opts.autoComplete); }
-                if (typeof opts.recording === "boolean") {
-                    if (opts.recording && state.recordingState !== "recording") startRecordingSession();
-                    else if (!opts.recording && state.recordingState === "recording") stopRecordingSession(false);
-                }
             }
         },
         state: function () {

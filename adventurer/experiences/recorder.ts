@@ -204,6 +204,8 @@ export class QuestEventRecorder {
         if (typeof window !== "undefined") {
             try {
                 window.postMessage({ type: "RECIPE_RECORDING_COMPLETED", recipe }, "*");
+            } catch {}
+            try {
                 if (window.top && window.top !== window) {
                     window.top.postMessage({ type: "RECIPE_RECORDING_COMPLETED", recipe }, "*");
                 }
@@ -308,17 +310,149 @@ export function buildRecorderScript(): string {
 
     var EXTRANEOUS_RE = /^(cosmetic|skin|inspect|camera|cam:|set:dim|glass:|console:lamp|pause|resume|settings|audio|volume|preview|side|optional)/i;
 
+    var MAX_KEEP_STRING = 40;
+    var MAX_SANITIZE_DEPTH = 6;
+    var MAX_SANITIZE_NODES = 400;
+    var ENTITY_PREFIX = "@entity:";
+    var DROP = {};
+    var TAG_RE = /^\\[[A-Za-z0-9_$ ]{1,40}(\\(\\d+\\))?\\]$/;
+    var SENSITIVE_KEY_RE = /^(access_?token|refresh_?token|id_?token|token|password|passwd|secret|api_?key|authorization|cookie|session_?id|jwt|bearer)$/i;
+    var SNOWFLAKE_RE = /(?<!\\d)\\d{15,}(?!\\d)/;
+    var UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+    var EMAIL_RE = /[\\w.+-]+@[\\w-]+\\.[\\w.-]+/;
+    var HEX_RE = /[0-9a-f]{16,}/i;
+    var JWT_RE = /eyJ[\\w-]{5,}\\.[\\w-]{5,}/;
+    var TOKENISH_RE = /^[A-Za-z0-9+\\/=.-]{24,}$/;
+    var URL_RE = /https?:\\/\\//i;
+
+    function sensitiveReason(text) {
+        if (text.length > MAX_KEEP_STRING) return "long";
+        if (SNOWFLAKE_RE.test(text)) return "discord id";
+        if (UUID_RE.test(text)) return "uuid";
+        if (EMAIL_RE.test(text)) return "email";
+        if (HEX_RE.test(text)) return "hex";
+        if (JWT_RE.test(text)) return "token";
+        if (URL_RE.test(text)) return "url";
+        if (TOKENISH_RE.test(text)) return "token";
+        return "";
+    }
+
+    /* Bounded mirror of recipe.ts sanitizeArgs, applied at capture time so the
+       event ring only ever holds plain, structured-clone-safe data. Functions,
+       class instances, cycles, oversized graphs and sensitive strings become
+       null; deriveAdvRecipe and the completion postMessage then stay cheap and
+       can never throw DataCloneError or freeze on a live engine object graph. */
+    function cleanArg(value, active, depth) {
+        if (++cleanArg.nodes > MAX_SANITIZE_NODES) return DROP;
+        if (depth > MAX_SANITIZE_DEPTH) return DROP;
+        if (value === null || typeof value === "boolean") return value;
+        if (typeof value === "number") {
+            return isFinite(value) ? value : DROP;
+        }
+        if (typeof value === "string") {
+            if (value.indexOf(ENTITY_PREFIX) === 0) {
+                return (value.length > ENTITY_PREFIX.length && value.length <= 120) ? value : DROP;
+            }
+            if (TAG_RE.test(value) || sensitiveReason(value)) return DROP;
+            return value;
+        }
+        if (typeof value === "object") {
+            if (active.indexOf(value) !== -1) return DROP;
+            active.push(value);
+            try {
+                if (Array.isArray(value)) {
+                    var outArr = [];
+                    for (var i = 0; i < value.length; i++) {
+                        if (typeof value[i] === "string" && value[i].indexOf("@truncated") === 0) continue;
+                        var ca = cleanArg(value[i], active, depth + 1);
+                        outArr.push(ca === DROP ? null : ca);
+                    }
+                    return outArr;
+                }
+                var outObj = {};
+                var keys = Object.keys(value);
+                for (var k = 0; k < keys.length; k++) {
+                    var key = keys[k];
+                    if (key === "@truncated") continue;
+                    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+                    if (SENSITIVE_KEY_RE.test(key)) continue;
+                    var cv = cleanArg(value[key], active, depth + 1);
+                    if (cv !== DROP) outObj[key] = cv;
+                }
+                return outObj;
+            } finally {
+                active.pop();
+            }
+        }
+        return DROP;
+    }
+
+    function sanitizeArgs(args) {
+        cleanArg.nodes = 0;
+        if (!args || !Array.isArray(args)) return [];
+        var active = [];
+        var out = [];
+        var removed = [];
+        for (var i = 0; i < args.length; i++) {
+            var res = cleanArg(args[i], active, 0);
+            out.push(res === DROP ? null : res);
+            removed.push(res === DROP);
+        }
+        while (out.length > 0 && removed[removed.length - 1]) {
+            out.pop();
+            removed.pop();
+        }
+        return out;
+    }
+
     function notifyTargets(msg) {
         if (typeof window === "undefined") return;
-        try { window.postMessage(msg, "*"); } catch (e) {}
+        var payload = msg;
+        try {
+            JSON.stringify(msg);
+        } catch (e) {
+            /* Defense in depth: a notification must never be lost to
+               unserializable data. Strip functions, then degrade to a minimal
+               recipe shell that still carries the completion signal. */
+            try {
+                payload = JSON.parse(JSON.stringify(msg, function (k, v) {
+                    return typeof v === "function" ? null : v;
+                }));
+            } catch (e2) {
+                var r = msg && msg.recipe;
+                payload = {
+                    type: msg && msg.type,
+                    recipe: r ? {
+                        format: r.format,
+                        version: r.version,
+                        application_id: r.application_id,
+                        scene: r.scene,
+                        name: r.name,
+                        created: r.created,
+                        verifiedCompletion: r.verifiedCompletion,
+                        completion: {
+                            version: 1,
+                            goal: r.completion && r.completion.goal,
+                            triggers: (r.completion && r.completion.triggers) || [],
+                            entries: [],
+                            suppress: ["leaderboard"],
+                            delay_ms: 0,
+                            source: "recorded"
+                        },
+                        optional_events: []
+                    } : undefined
+                };
+            }
+        }
+        try { window.postMessage(payload, "*"); } catch (e) {}
         try {
             if (window.parent && window.parent !== window) {
-                window.parent.postMessage(msg, "*");
+                window.parent.postMessage(payload, "*");
             }
         } catch (e) {}
         try {
             if (window.top && window.top !== window && window.top !== window.parent) {
-                window.top.postMessage(msg, "*");
+                window.top.postMessage(payload, "*");
             }
         } catch (e) {}
     }
@@ -395,6 +529,7 @@ export function buildRecorderScript(): string {
 
             var args = [];
             for (var i = 1; i < arguments.length; i++) args.push(arguments[i]);
+            args = sanitizeArgs(args);
 
             var id = ++this.eventIdSeq;
             var parentId = this._callStack.length > 0
@@ -469,7 +604,7 @@ export function buildRecorderScript(): string {
                     timestamp: Date.now(),
                     scope: "arise",
                     name: "quest-progress",
-                    args: [payload],
+                    args: sanitizeArgs([payload]),
                     isProgress: true
                 });
                 notifyTargets({ type: "RECIPE_RECORDING_PROGRESS", count: this.events.length });
