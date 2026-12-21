@@ -778,6 +778,13 @@ function injectSkipStyles() {
             pointer-events: none !important;
         }
 
+        /* Keep the 3-dot Actions button clickable on skipped tiles so quests can be unskipped */
+        article.adventurer-skipped [class*='topRow_'] [aria-label='Actions'],
+        article.adventurer-skipped [class*='topRow_'] [aria-label='Actions'] * {
+            pointer-events: auto !important;
+            cursor: pointer !important;
+        }
+
         /* Forcefully strip Discord's native background change and zoom effect on skipped tiles */
         article.adventurer-skipped:hover {
             background-color: transparent !important;
@@ -829,57 +836,88 @@ function injectSkipButton(menu: HTMLElement, questId: string) {
     const group = menu.querySelector("div[role='group']");
     if (!group) return;
 
-    const existingItem = group.querySelector("div[role='menuitem']");
+    const existingItem = group.querySelector("div[role='menuitem']") as HTMLElement | null;
     if (!existingItem) return;
 
-    // Dynamically extract Discord's active hover class (e.g., focused_c1e9c4) to spoof it flawlessly
-    const focusMatch = existingItem.className.match(/focused_[a-zA-Z0-9]+/);
-    const focusClass = focusMatch ? focusMatch[0] : "focused_c1e9c4";
-    const baseClass = existingItem.className.replace(new RegExp(`\\b${focusClass}\\b`, 'g'), '').trim();
+    // Extract Discord's live menu classes from the existing item so icon & label match natively
+    const exIconContainer = existingItem.querySelector("div[class*='iconContainer_']");
+    const exIconSvg = exIconContainer?.querySelector("svg");
+    const exLabel = existingItem.querySelector("div[class*='label_']");
+    const focusMatch = existingItem.className.match(/\bfocused_[a-zA-Z0-9_-]+\b/);
+    const focusClass = focusMatch ? focusMatch[0] : "";
+    const baseClass = focusClass
+        ? existingItem.className.replace(new RegExp(`\\b${focusClass}\\b`, "g"), "").trim()
+        : existingItem.className;
 
     const item = document.createElement("div");
     item.setAttribute("role", "menuitem");
     item.setAttribute("tabindex", "-1");
-    item.className = baseClass + " adventurer-skip-btn";
+    item.className = `${baseClass} adventurer-skip-btn`;
 
-    item.innerHTML = `
-        <div class="label_c1e9c4" style="color: var(--text-normal)">${isSkipped ? "Unskip quest" : "Skip quest"}</div>
-        <div class="iconContainer_c1e9c4" style="color: var(--text-normal)">
-            <svg class="icon_c1e9c4" aria-hidden="true" role="img" xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" viewBox="0 0 24 24">
-                <path fill="currentColor" d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Zm0-2a8 8 0 1 1 0-16 8 8 0 0 1 0 16Zm3.54-10.12L10.12 4.46a1 1 0 0 0-1.41 1.41l5.41 5.42-5.41 5.41a1 1 0 0 0 1.41 1.42l5.42-5.42a1 1 0 0 0 0-1.42Z"></path>
-            </svg>
-        </div>
+    // Match native left-to-right order: leading icon first, label second
+    const iconContainer = document.createElement("div");
+    if (exIconContainer) iconContainer.className = exIconContainer.className;
+    iconContainer.innerHTML = `
+        <svg class="${exIconSvg?.getAttribute("class") || ""}" aria-hidden="true" role="img" xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none" viewBox="0 0 24 24">
+            <path fill="currentColor" d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Zm0-2a8 8 0 1 1 0-16 8 8 0 0 1 0 16Zm3.54-10.12L10.12 4.46a1 1 0 0 0-1.41 1.41l5.41 5.42-5.41 5.41a1 1 0 0 0 1.41 1.42l5.42-5.42a1 1 0 0 0 0-1.42Z"></path>
+        </svg>
     `;
 
-    const exLabel = existingItem.querySelector("div[class^='label_']");
-    const exIcon = existingItem.querySelector("div[class^='iconContainer_']");
-    if (exLabel) item.querySelector("div")!.className = exLabel.className;
-    if (exIcon) item.querySelector("div:nth-child(2)")!.className = exIcon.className;
+    const labelEl = document.createElement("div");
+    if (exLabel) labelEl.className = exLabel.className;
+    labelEl.textContent = isSkipped ? "Unskip quest" : "Skip quest";
+
+    item.appendChild(iconContainer);
+    item.appendChild(labelEl);
+
+    // Sync hover highlight with sibling items so there is never a double-highlight
+    const findLiveFocusClass = (): string => {
+        if (focusClass) return focusClass;
+        for (const sib of menu.querySelectorAll("div[role='menuitem']")) {
+            const m = sib.className.match(/\bfocused_[a-zA-Z0-9_-]+\b/);
+            if (m) return m[0];
+        }
+        return "";
+    };
+
+    const clearFocusFromAll = () => {
+        const fc = findLiveFocusClass();
+        if (!fc) return;
+        menu.querySelectorAll("div[role='menuitem']").forEach(el => {
+            if (el !== item) el.classList.remove(fc);
+        });
+    };
 
     item.addEventListener("mouseenter", () => {
-        // Forcefully strip Discord's native hover class from sibling items to prevent double-highlights
-        group.querySelectorAll("div[role='menuitem']").forEach(sib => {
-            if (sib !== item) sib.classList.remove(focusClass);
-        });
-        item.classList.add(focusClass);
-        item.querySelector("div")!.style.color = "var(--interactive-active)";
-        item.querySelector("div:nth-child(2)")!.style.color = "var(--interactive-active)";
+        clearFocusFromAll();
+        const fc = findLiveFocusClass();
+        if (fc) item.classList.add(fc);
     });
 
     item.addEventListener("mouseleave", () => {
-        item.classList.remove(focusClass);
-        item.querySelector("div")!.style.color = "var(--text-normal)";
-        item.querySelector("div:nth-child(2)")!.style.color = "var(--text-normal)";
+        const fc = findLiveFocusClass();
+        if (fc) item.classList.remove(fc);
+    });
+
+    // Clear our hover state whenever the user moves onto any native menu item
+    menu.querySelectorAll("div[role='menuitem']").forEach(sib => {
+        if (sib === item) return;
+        sib.addEventListener("mouseenter", () => {
+            const fc = findLiveFocusClass();
+            if (fc) item.classList.remove(fc);
+        });
     });
 
     item.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
         toggleSkipQuest(questId);
+        labelEl.textContent = getSkippedQuests().includes(questId) ? "Unskip quest" : "Skip quest";
 
         document.querySelectorAll("article[id^='quest-tile-']").forEach(applySkipVisuals);
 
-        // Target the overlay backdrop to force Discord's native React popout to unmount
+        // Close the Popout/ContextMenu cleanly (Escape works for both Popout and Menu)
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true }));
         const backdrop = document.querySelector("div[class*='backdrop_']");
         if (backdrop) {
             backdrop.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
