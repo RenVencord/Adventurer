@@ -30,6 +30,14 @@ import "./questHome/nativeQuestHome.css";
 import "./questHome/questHomePopout.css";
 import { CustomQuestHome } from "./questHome/CustomQuestHome";
 import { openQuestHomeOnboardingModal } from "./questHome/QuestHomeOnboardingModal";
+import {
+    ensureNitro1DayInShop,
+    ensureNitro1DayOrder,
+    getCachedNitroPrices,
+    NITRO_1_DAY_SHOP_URL,
+    NITRO_3_DAY_SKU,
+} from "./orbsShop/nitroCreditRestore";
+import { openNitroPriceWarningModal } from "./orbsShop/NitroPriceWarningModal";
 
 const _questHomeWrapperCache = new WeakMap<React.ComponentType<any>, React.ComponentType<any>>();
 
@@ -220,6 +228,11 @@ const settings = definePluginSettings({
         description: "Internal flag tracking whether the Quest Home redesign onboarding modal has been shown",
         default: false,
         hidden: true
+    },
+    skipNitro3DayWarning: {
+        type: OptionType.BOOLEAN,
+        description: "Don't warn before redeeming the 3-Day Nitro Credit for Orbs (when the 1-Day Nitro Credit is cheaper)",
+        default: false
     },
     enableVideoTabOut: {
         type: OptionType.BOOLEAN,
@@ -4011,6 +4024,36 @@ export default definePlugin({
         return wrapped;
     },
 
+    wrapOrbCheckout(origB4: (args: any) => any) {
+        return function AdventurerOrbCheckout(args: any) {
+            if (args?.skuId === NITRO_3_DAY_SKU && !settings.store.skipNitro3DayWarning) {
+                const { price1Day, price3Day } = getCachedNitroPrices();
+                openNitroPriceWarningModal({
+                    price1Day,
+                    price3Day,
+                    onTakeMeThere: () => {
+                        ensureNitro1DayInShop();
+                        try {
+                            NavigationRouter.transitionTo(NITRO_1_DAY_SHOP_URL);
+                        } catch {
+                            location.hash = `#itemSkuId=1298745361602449479`;
+                        }
+                    },
+                    onProceedAndDontAsk: () => {
+                        settings.store.skipNitro3DayWarning = true;
+                        origB4(args);
+                    },
+                });
+                return;
+            }
+            return origB4(args);
+        };
+    },
+
+    ensureNitro1DayOrder(skuIds: readonly string[]) {
+        return ensureNitro1DayOrder(skuIds);
+    },
+
     shouldShowBar(quest: any) {
         if (settings.store.barHidden) return false;
 
@@ -4067,6 +4110,37 @@ export default definePlugin({
             replacement: {
                 match: /([a-zA-Z0-9_$]+)\.d\(([a-zA-Z0-9_$]+),\{default:\(\)=>([a-zA-Z0-9_$]+)\}\)/,
                 replace: "$1.d($2,{default:()=>$self.getQuestHomeComponent($3)})"
+            }
+        },
+        {
+            find: '"orb-checkout-payment-modal-key"',
+            replacement: {
+                match: /([a-zA-Z0-9_$]+)\.d\(([a-zA-Z0-9_$]+),\{\},\{B4:(function\([a-zA-Z0-9_$]+\)\{.+?\}),o6:/,
+                replace: "$1.d($2,{},{B4:$self.wrapOrbCheckout($3),o6:"
+            }
+        },
+        {
+            find: '"shop_home_carousel"',
+            replacement: {
+                match: /([a-zA-Z0-9_$]+)\(([a-zA-Z0-9_$]+)\.rankedSkuIds\)/,
+                replace: "$1($self.ensureNitro1DayOrder($2.rankedSkuIds))"
+            }
+        },
+        {
+            // CollectiblesCategoryStore mutates its products Map in place on COLLECTIBLES_PRODUCT_FETCH_SUCCESS,
+            // so hooks memoizing on the Map reference (like the Orbs Shop hero row) never see injected products.
+            find: 'displayName="CollectiblesCategoryStore"',
+            replacement: {
+                match: /(COLLECTIBLES_PRODUCT_FETCH_SUCCESS:function\([a-zA-Z0-9_$]+\)\{[\s\S]*?)([a-zA-Z0-9_$]+)\.set\(([a-zA-Z0-9_$]+),([a-zA-Z0-9_$]+)\),/,
+                replace: "$1($2=new Map($2)).set($3,$4),"
+            }
+        },
+        {
+            // Discord hardcodes a client-side hide check for PREMIUM_TIER_2_1_DAY (1298745361602449479) in ShopProductCard.
+            find: '"collectibles-shop-product-card"',
+            replacement: {
+                match: /([a-zA-Z0-9_$]+)===[a-zA-Z0-9_$]+\.[a-zA-Z0-9_$]+\.PREMIUM_TIER_2_1_DAY&&![a-zA-Z0-9_$]+/,
+                replace: "false"
             }
         }
     ],
@@ -4638,6 +4712,9 @@ export default definePlugin({
         FluxDispatcher.subscribe("QUESTS_FETCH_CURRENT_QUESTS_SUCCESS", onQuestsFetched);
         FluxDispatcher.subscribe("QUESTS_SEND_HEARTBEAT_SUCCESS", processQuests);
         FluxDispatcher.subscribe("QUESTS_ENROLL_SUCCESS", onQuestsFetched);
+        FluxDispatcher.subscribe("COLLECTIBLES_SHOP_HOME_FETCH_SUCCESS", ensureNitro1DayInShop);
+        FluxDispatcher.subscribe("COLLECTIBLES_CATEGORIES_FETCH_SUCCESS", ensureNitro1DayInShop);
+        ensureNitro1DayInShop();
 
         if (settings.store.enableVideoTabOut) {
             startVideoObserver();
@@ -4671,6 +4748,8 @@ export default definePlugin({
         FluxDispatcher.unsubscribe("QUESTS_FETCH_CURRENT_QUESTS_SUCCESS", onQuestsFetched);
         FluxDispatcher.unsubscribe("QUESTS_SEND_HEARTBEAT_SUCCESS", processQuests);
         FluxDispatcher.unsubscribe("QUESTS_ENROLL_SUCCESS", onQuestsFetched);
+        FluxDispatcher.unsubscribe("COLLECTIBLES_SHOP_HOME_FETCH_SUCCESS", ensureNitro1DayInShop);
+        FluxDispatcher.unsubscribe("COLLECTIBLES_CATEGORIES_FETCH_SUCCESS", ensureNitro1DayInShop);
         QUEST_SYNC_EVENTS.forEach(type => FluxDispatcher.unsubscribe(type, scheduleQuestSync));
         if (_questSyncTimer) {
             clearTimeout(_questSyncTimer);

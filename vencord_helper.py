@@ -35,12 +35,21 @@ def broken_plugin_hint(build_output: str) -> str:
     if any(name == plugin_files.PLUGIN_DIR_NAME or name.startswith(plugin_files.PLUGIN_DIR_NAME + "/")
            for _, name in matches):
         return ""
-    location, folder = matches[0]
+    unique = list(dict.fromkeys(matches))
+    if len(unique) == 1:
+        location, folder = unique[0]
+        return (
+            f"\n\nThis failure is caused by a broken plugin folder '{folder}' in Vencord's src/{location} "
+            "directory: a third-party plugin that was incompletely installed or removed (its entry point "
+            f"is missing). Delete the folder 'src/{location}/{folder}' in your Vencord source directory, "
+            "or reinstall that plugin completely, then build again. The Adventurer plugin itself is not affected."
+        )
+    folder_list = ", ".join(f"'src/{loc}/{name}'" for loc, name in unique)
     return (
-        f"\n\nThis failure is caused by a broken plugin folder '{folder}' in Vencord's src/{location} "
-        "directory: a third-party plugin that was incompletely installed or removed (its entry point "
-        f"is missing). Delete the folder 'src/{location}/{folder}' in your Vencord source directory, "
-        "or reinstall that plugin completely, then build again. The Adventurer plugin itself is not affected."
+        f"\n\nThis failure is caused by {len(unique)} broken plugin folders in Vencord's source directory: "
+        f"{folder_list}. These appear to be third-party plugins that were incompletely installed or removed "
+        "(their entry points are missing). Delete those folders or reinstall them completely, then build again. "
+        "The Adventurer plugin itself is not affected."
     )
 
 
